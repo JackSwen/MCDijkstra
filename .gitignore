@@ -1,0 +1,13 @@
+# build
+bin/
+
+# pipeline outputs
+mc_out/
+path/
+mmpbsa.txt
+mmpbsa_class.txt
+mmpbsa_cluster.txt
+*.energy
+
+# macOS
+.DS_Store
