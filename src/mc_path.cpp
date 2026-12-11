@@ -3,11 +3,14 @@
 //
 // Input : mmpbsa_cluster.txt (written by mmpbsa_analysis.sh):
 //           ID  cx  cy  cz  min_energy  max_energy  name_of_min_energy  name_of_max_energy
-//         The first data row is the initial state and the last data row the
-//         final state; these have a single energy:
-//           ID  cx  cy  cz  energy
 //         '#' and empty lines are skipped; a header line starting with "ID"
 //         (or "cx") is skipped; extra columns are tolerated.
+//         The initial and final states are compiled in (il.txt) and appended
+//         as the start and target nodes:
+//           initial_frame  -31.4667  -31.7587  14.742   5.582560031
+//           last_frame      -0.982287  75.8804  25.3690 -53.3826
+//         (positions = mass-weighted COM of the mobile monomer in the
+//         antiparallel / parallel dimer structures).
 // Graph : nodes = cluster positions of the mobile monomer's mass center
 //         (stage-1 Monte Carlo positions; Emin/Emax = min/max energy over
 //         the stage-2 rotations at that position).
@@ -24,9 +27,10 @@
 //   --outdir <dir>   output directory (default: path)
 //   --cutoff <f>     max center distance for a graph edge, Angstrom (default 10)
 //   --barrier on|off barrier rule on edges (default: on, as in method.docx)
+//   --no-pdb         skip path.pdb (write only path.tsv)
 //   --from <spec>    start: cluster index (1-based), pose name, or x,y,z (nearest node)
 //   --to <spec>      target: same forms as --from
-//   (defaults: --from = global min-energy cluster, --to = global max-energy cluster)
+//   (defaults: --from = initial state, --to = final state)
 
 #include <algorithm>
 #include <cmath>
@@ -50,13 +54,23 @@ struct Node {
     std::string nameMin, nameMax;
 };
 
+// initial / final states from il.txt (position = mass-weighted COM of the
+// mobile monomer; energy = binding free energy)
+struct StateNode {
+    double x, y, z, e;
+    const char* name;
+};
+constexpr StateNode INITIAL_STATE{-31.4667, -31.7587, 14.742, 5.582560031, "initial"};
+constexpr StateNode FINAL_STATE{-0.982287, 75.8804, 25.3690, -53.3826, "last"};
+
 struct Options {
     std::string input = "mmpbsa_cluster.txt";
     std::string outdir = "path";
     double cutoff = 10.0;
     bool barrier = true;
-    std::string from;  // empty -> global min-energy cluster
-    std::string to;    // empty -> global max-energy cluster
+    bool pdb = true;
+    std::string from;  // empty -> built-in initial state
+    std::string to;    // empty -> built-in final state
 };
 
 void printUsage(const char* prog) {
@@ -68,10 +82,11 @@ void printUsage(const char* prog) {
         "  --outdir <dir>   output directory (default: path)\n"
         "  --cutoff <f>     max center distance for a graph edge, Angstrom (default 10)\n"
         "  --barrier on|off barrier rule on edges (default: on)\n"
+        "  --no-pdb         skip path.pdb (write only path.tsv)\n"
         "  --from <spec>    start: cluster index (1-based), pose name, or x,y,z\n"
         "  --to <spec>      target: same forms as --from\n"
-        "  (defaults: --from = first row (initial state),\n"
-        "             --to   = last row (final state))\n";
+        "  (defaults: --from = built-in initial state,\n"
+        "             --to   = built-in final state, from il.txt)\n";
 }
 
 bool parseArgs(int argc, char** argv, Options& o) {
@@ -95,6 +110,7 @@ bool parseArgs(int argc, char** argv, Options& o) {
             else if (v == "off" || v == "0" || v == "false") o.barrier = false;
             else { std::cerr << "ERROR: --barrier expects on|off\n"; return false; }
         }
+        else if (a == "--no-pdb") { o.pdb = false; }
         else if (a == "--from") { if (!need(i, a.c_str())) return false; o.from = argv[i]; }
         else if (a == "--to") { if (!need(i, a.c_str())) return false; o.to = argv[i]; }
         else if (a == "-h" || a == "--help") { printUsage(argv[0]); return false; }
@@ -150,6 +166,27 @@ bool parseClusterTsv(const std::string& path, std::vector<Node>& nodes) {
     return true;
 }
 
+// Structure of a node, tried in order:
+//   <input_dir>/<name>/lastframe.pdb   (minimized last frame, old layout)
+//   <input_dir>/<name>.pdb             (pose copied next to the cluster file)
+//   <input_dir>/../mcpose/mcpose_*/<name>.pdb   (raw accepted MC poses)
+bool findPdb(const std::filesystem::path& inputDir, const std::string& name,
+             std::filesystem::path& found) {
+    std::error_code ec;
+    std::filesystem::path p = inputDir / name / "lastframe.pdb";
+    if (std::filesystem::exists(p, ec)) { found = p; return true; }
+    p = inputDir / (name + ".pdb");
+    if (std::filesystem::exists(p, ec)) { found = p; return true; }
+    std::filesystem::path mcposeDir = inputDir.parent_path() / "mcpose";
+    for (std::filesystem::directory_iterator it(mcposeDir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec)) continue;
+        if (it->path().filename().string().rfind("mcpose_", 0) != 0) continue;
+        p = it->path() / (name + ".pdb");
+        if (std::filesystem::exists(p, ec)) { found = p; return true; }
+    }
+    return false;
+}
+
 // --from/--to spec: cluster ID (the line ID column), a pose name (min or
 // max name of a cluster), or "x,y,z" coordinates -> nearest cluster
 int resolveNode(const std::vector<Node>& nodes, const std::string& spec) {
@@ -191,6 +228,22 @@ int main(int argc, char** argv) {
     std::vector<Node> nodes;
     if (!parseClusterTsv(o.input, nodes)) return 1;
 
+    // append the initial and final states (il.txt) as start / target nodes
+    int maxId = 0;
+    for (const Node& n : nodes) maxId = std::max(maxId, n.id);
+    auto addState = [&](const StateNode& s, int id) {
+        Node n;
+        n.id = id;
+        n.x = s.x; n.y = s.y; n.z = s.z;
+        n.emin = n.emax = s.e;
+        n.nameMin = n.nameMax = s.name;
+        nodes.push_back(n);
+    };
+    addState(INITIAL_STATE, 0);
+    addState(FINAL_STATE, maxId + 1);
+    const int initialIdx = (int)nodes.size() - 2;
+    const int finalIdx = (int)nodes.size() - 1;
+
     int start = -1, target = -1;
     if (!o.from.empty()) {
         start = resolveNode(nodes, o.from);
@@ -207,8 +260,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (start < 0) start = 0;                                  // first row: initial state
-    if (target < 0) target = (int)nodes.size() - 1;            // last row: final state
+    if (start < 0) start = initialIdx;                         // initial state (il.txt)
+    if (target < 0) target = finalIdx;                         // final state (il.txt)
 
     std::cout << "Nodes             : " << nodes.size() << "\n";
     std::cout << "Start (initial)   : " << nodes[start].id << " (" << nodes[start].nameMin
@@ -291,8 +344,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::ofstream tsv(o.outdir + "/path.tsv");
-    std::ofstream pdb(o.outdir + "/path.pdb");
-    if (!tsv || !pdb) {
+    std::ofstream pdb;
+    if (o.pdb) pdb.open(o.outdir + "/path.pdb");
+    if (!tsv || (o.pdb && !pdb)) {
         std::cerr << "ERROR: cannot write outputs in " << o.outdir << "\n";
         return 1;
     }
@@ -300,8 +354,8 @@ int main(int argc, char** argv) {
     tsv.setf(std::ios::fixed);
     tsv.precision(4);
 
-    // pdb of each cluster = minimized last frame of its min-energy pose,
-    // looked up next to the input file: <input_dir>/<name_min>/lastframe.pdb
+    // pdb of each cluster = minimized last frame of its min-energy pose
+    // (or the raw MC pose, see findPdb)
     std::filesystem::path inputDir = std::filesystem::absolute(o.input).parent_path();
 
     int rank = 0;
@@ -311,7 +365,13 @@ int main(int argc, char** argv) {
             << nodes[u].z << '\t' << nodes[u].emin << '\t' << nodes[u].emax << '\t'
             << dist[u] << '\t' << nodes[u].nameMin << '\t' << nodes[u].nameMax << '\n';
 
-        std::filesystem::path pdbPath = inputDir / nodes[u].nameMin / "lastframe.pdb";
+        if (!o.pdb) continue;
+        std::filesystem::path pdbPath;
+        if (!findPdb(inputDir, nodes[u].nameMin, pdbPath)) {
+            std::cerr << "WARNING: no structure found for " << nodes[u].nameMin
+                      << " (skipped in path.pdb)\n";
+            continue;
+        }
         std::ifstream src(pdbPath);
         if (!src) {
             std::cerr << "WARNING: cannot read " << pdbPath
@@ -327,10 +387,12 @@ int main(int argc, char** argv) {
         pdb << "ENDMDL\n";
     }
     tsv.close();
-    pdb.close();
+    if (o.pdb) pdb.close();
 
     std::cout << "Path length       : " << path.size() << " clusters\n";
     std::cout << "Path total cost   : " << dist[target] << " kcal/mol\n";
-    std::cout << "Wrote " << o.outdir << "/path.tsv and " << o.outdir << "/path.pdb\n";
+    std::cout << "Wrote " << o.outdir << "/path.tsv";
+    if (o.pdb) std::cout << " and " << o.outdir << "/path.pdb";
+    std::cout << "\n";
     return 0;
 }

@@ -1,37 +1,37 @@
-// mc_pose.cpp — two-step Monte Carlo pose generator for a dimer.
+// mc_pose.cpp — two-stage Monte Carlo pose generator for a dimer.
 //
-// Input : a fixed monomer PDB and a moving monomer PDB (any two chains;
-//         they need not be identical, so hetero-dimers work too).
-// Move  : the moving monomer is placed on a sphere AROUND THE FIXED
-//         monomer's mass center, sampled in concentric shells (levels):
-//           level 1: 10-20 A, level 2: 20-30 A, ... (--dmin..--dmax,
-//           --levels shells; defaults 10..70 A, 6 shells of 10 A).
-//         Two steps per pose:
-//           step 1 - a POSITION is sampled: random direction x random
-//                    distance within the level's shell, measured from the
-//                    FIXED center; this decides the mass center of the
-//                    moving monomer (--pos positions per level);
-//           step 2 - for each position, --rots uniform random rotations
-//                    around its own center are tried.
-// Clash : any fixed/moving atom pair closer than CLASH_MIN_DIST (see the
-//         compile-time constant below) rejects the pose: only clash-free
-//         dimers are written.
-// Output: <outdir>/<DIST>_MMMM_RRRR.pdb
-//                    DIST = the moving distance (A, rounded to an integer) -
-//                    this number is the "distance package" identifier,
-//                    MMMM = global position id (uniqueness),
-//                    RRRR = rotation id; rejected poses have no PDB
-//         pose_0000_0000.pdb           (the native, unmoved dimer)
-//         <outdir>/moves.tsv           every attempt: level, position,
-//                                      direction, distance, translation,
-//                                      rotation matrix, center, status
-//         <outdir>/levels.txt          per level: attempts, accepted,
-//                                      success ratio
+// Input : a fixed monomer PDB and a moving monomer PDB (any two chains).
+// Move  : the moving monomer's mass center is placed on a sphere around the
+//         FIXED monomer's mass center:
+//           - probing: starting at --dmin (default 10 A), --probe attempts
+//             (default 100) are tried at each distance in 2-A steps; the
+//             first distance with a clash-free attempt is d0 (too-close
+//             distances never succeed, so they are skipped automatically)
+//           - Monte Carlo: --attempt moving attempts at the FIRST distance
+//             (d0); farther distances (2-A shells) get more attempts
+//             following the SPHERE AREA RATIO: n(d) = N * (d/d0)^2
+//           - each accepted position gets a fixed number of --rots random
+//             rotations around its own center
+// Clash : any fixed/moving atom pair closer than CLASH_MIN_DIST (compile-
+//         time constant below) rejects the pose.
+// Output: <outdir>/<CCCC>_<RRRR>_<DD>.pdb
+//                    CCCC = mass-center cluster id (accepted position),
+//                    RRRR = rotation attempt id,
+//                    DD   = moving distance in A (integer)
+//         pose_0000_0000.pdb             (the native, unmoved dimer)
+//         <outdir>/moves.tsv             comprehensive log of EVERY attempt
+//                                        (native, probing and Monte Carlo):
+//           pose_id  phase  cluster_id  rot  dist  dirx diry dirz  tx ty tz
+//           r00..r08  cx cy cz  status
+//         <outdir>/levels.txt            per-distance acceptance statistics
 //
 // Usage:
 //   mc_pose --fixed F.pdb --moving M.pdb --outdir DIR
-//           [--levels N] [--pos N] [--rots N] [--dmin D] [--dmax D] [--seed S]
+//           [--attempt N] [--rots R] [--dmin D] [--dmax D]
+//           [--probe P] [--seed S]
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +41,9 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // ----------------------------------------------------------------------
 // compile-time parameters (change here, then recompile with "make")
@@ -59,9 +62,10 @@ struct Atom {
 
 struct Options {
     std::string fixedPdb, movingPdb, outdir;
-    int levels = 6;    // 10-A shells: 10-20, 20-30, ..., 60-70
-    int pos = 10;      // --attempt: moving attempts (positions) per level
-    int rots = 1000;   // rotations per position
+    int attempt = 10000;      // moving attempts at the FIRST distance (d0)
+    int rots = 1000;          // fixed rotations per accepted position
+    int probe = 100;          // probing attempts per distance
+    int threads = 1;          // OpenMP threads for the Monte Carlo phase
     double dmin = 10.0, dmax = 70.0;
     unsigned long long seed = 0;
 };
@@ -73,12 +77,13 @@ void printUsage(const char* prog) {
         "  --fixed <pdb>   fixed monomer PDB\n"
         "  --moving <pdb>  moving monomer PDB\n"
         "  --outdir <dir>  output directory (pose PDBs, moves.tsv, levels.txt)\n"
-        "  --levels <n>    number of distance shells (default 6: 10-20, ..., 60-70)\n"
-        "  --attempt <n>   moving attempts per level - each samples a random\n"
-        "                  direction + distance in the shell (default 10)\n"
-        "  --rots <n>      rotations tried per moving attempt (default 1000)\n"
-        "  --dmin <f>      inner shell radius, A (default 10)\n"
-        "  --dmax <f>      outer shell radius, A (default 70)\n"
+        "  --attempt <n>   moving attempts at the first distance d0 (default 10000);\n"
+        "                  distance d gets n*(d/d0)^2 attempts (sphere area ratio)\n"
+        "  --rots <n>      fixed rotations per accepted position (default 1000)\n"
+        "  --dmin <f>      probing start distance, A (default 10)\n"
+        "  --dmax <f>      outer distance, A (default 70)\n"
+        "  --probe <n>     attempts per distance while probing (default 100)\n"
+        "  --threads <n>   OpenMP threads for the Monte Carlo phase (default 1)\n"
         "  --seed <n>      RNG seed (default: random)\n";
 }
 
@@ -96,9 +101,10 @@ bool parseArgs(int argc, char** argv, Options& o) {
         if (a == "--fixed") { v = next(i, a.c_str()); if (!v) return false; o.fixedPdb = v; }
         else if (a == "--moving") { v = next(i, a.c_str()); if (!v) return false; o.movingPdb = v; }
         else if (a == "--outdir") { v = next(i, a.c_str()); if (!v) return false; o.outdir = v; }
-        else if (a == "--levels") { v = next(i, a.c_str()); if (!v) return false; o.levels = std::atoi(v); }
-        else if (a == "--attempt") { v = next(i, a.c_str()); if (!v) return false; o.pos = std::atoi(v); }
+        else if (a == "--attempt") { v = next(i, a.c_str()); if (!v) return false; o.attempt = std::atoi(v); }
         else if (a == "--rots") { v = next(i, a.c_str()); if (!v) return false; o.rots = std::atoi(v); }
+        else if (a == "--probe") { v = next(i, a.c_str()); if (!v) return false; o.probe = std::atoi(v); }
+        else if (a == "--threads") { v = next(i, a.c_str()); if (!v) return false; o.threads = std::atoi(v); }
         else if (a == "--dmin") { v = next(i, a.c_str()); if (!v) return false; o.dmin = std::atof(v); }
         else if (a == "--dmax") { v = next(i, a.c_str()); if (!v) return false; o.dmax = std::atof(v); }
         else if (a == "--seed") { v = next(i, a.c_str()); if (!v) return false; o.seed = std::strtoull(v, nullptr, 10); }
@@ -109,8 +115,8 @@ bool parseArgs(int argc, char** argv, Options& o) {
         std::cerr << "ERROR: --fixed, --moving and --outdir are required\n";
         return false;
     }
-    if (o.levels < 1 || o.pos < 1 || o.rots < 1 || o.dmax <= o.dmin || o.dmin < 0) {
-        std::cerr << "ERROR: --levels/--pos/--rots must be positive and --dmax > --dmin >= 0\n";
+    if (o.attempt < 1 || o.rots < 1 || o.probe < 1 || o.threads < 1 || o.dmax <= o.dmin || o.dmin < 0) {
+        std::cerr << "ERROR: --attempt/--rots/--probe/--threads must be positive and --dmax > --dmin >= 0\n";
         return false;
     }
     return true;
@@ -306,16 +312,16 @@ void writeDimer(const std::string& path,
     out << "END\n";
 }
 
-void logRow(std::ofstream& log, const char* poseId, int level, int pos, int rot,
-            double dirx, double diry, double dirz, double dist,
-            double tx, double ty, double tz, const double R[9],
+void logRow(std::ofstream& log, const char* poseId, const char* phase,
+            int cluster, int rot, double dirx, double diry, double dirz,
+            double dist, double tx, double ty, double tz, const double R[9],
             double cx, double cy, double cz, const char* status) {
     char buf[1024];
     std::snprintf(buf, sizeof buf,
-        "%s\t%d\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.4f\t%.4f\t%.4f\t%.4f\t"
+        "%s\t%s\t%d\t%d\t%.4f\t%.6f\t%.6f\t%.6f\t%.4f\t%.4f\t%.4f\t"
         "%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t"
         "%.4f\t%.4f\t%.4f\t%s\n",
-        poseId, level, pos, rot, dirx, diry, dirz, dist, tx, ty, tz,
+        poseId, phase, cluster, rot, dist, dirx, diry, dirz, tx, ty, tz,
         R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8],
         cx, cy, cz, status);
     log << buf;
@@ -349,9 +355,10 @@ int main(int argc, char** argv) {
               << mcx << " " << mcy << " " << mcz << "\n";
     std::cout << "Native center distance: " << nativeDist << " A\n";
     std::cout << "Clash threshold: " << CLASH_MIN_DIST << " A (compile-time constant)\n";
-    std::cout << "Levels: " << o.levels << " shells " << o.dmin << "-" << o.dmax
-              << " A around the fixed center, " << o.pos << " moving attempts x "
-              << o.rots << " rotations each\n";
+    std::cout << "Probing " << o.dmin << " A upward (" << o.probe
+              << " attempts per distance), then " << o.attempt
+              << " moving attempts at the first distance, scaled by (d/d0)^2, "
+              << o.rots << " rotations per accepted position\n";
 
     Grid grid;
     grid.build(fixed);
@@ -362,98 +369,234 @@ int main(int argc, char** argv) {
         std::cerr << "ERROR: cannot write " << o.outdir << "/moves.tsv or levels.txt\n";
         return 1;
     }
-    log << "pose_id\tlevel\tpos\trot\tdirx\tdiry\tdirz\tdist\ttx\tty\ttz\t"
+    log << "pose_id\tphase\tcluster_id\trot\tdist\tdirx\tdiry\tdirz\ttx\tty\ttz\t"
            "r00\tr01\tr02\tr03\tr04\tr05\tr06\tr07\tr08\t"
            "cx\tcy\tcz\tstatus\n";
     log.setf(std::ios::fixed);
-    lvl << "level\trange_A\tattempts\taccepted\tsuccess_ratio\n";
+    lvl << "distance\tphase\tattempts\taccepted\tsuccess_ratio\n";
     lvl.setf(std::ios::fixed);
     lvl.precision(4);
 
-    // native pose: no move
+    Rng rng(o.seed);
+    std::vector<double> nx(moving.size()), ny(moving.size()), nz(moving.size());
+    char name[64];
+    std::atomic<long long> totalAttempts{0}, totalAccepted{0};
+
+    // move the moving monomer to (dir, dist, rotation) around the fixed center
+    auto transform = [&](double dirx, double diry, double dirz, double dist,
+                         const double R[9], double& cx, double& cy, double& cz) {
+        cx = fcx + dist * dirx;
+        cy = fcy + dist * diry;
+        cz = fcz + dist * dirz;
+        for (std::size_t i = 0; i < moving.size(); ++i) {
+            double dx = moving[i].x - mcx;
+            double dy = moving[i].y - mcy;
+            double dz = moving[i].z - mcz;
+            nx[i] = R[0] * dx + R[1] * dy + R[2] * dz + cx;
+            ny[i] = R[3] * dx + R[4] * dy + R[5] * dz + cy;
+            nz[i] = R[6] * dx + R[7] * dy + R[8] * dz + cz;
+        }
+    };
+
+    // ---- native pose: no move ----
     {
-        std::vector<double> nx(moving.size()), ny(moving.size()), nz(moving.size());
+        double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        transform(0, 0, 0, 0, I, nx[0], ny[0], nz[0]);  // identity (unused values)
         for (std::size_t i = 0; i < moving.size(); ++i) {
             nx[i] = moving[i].x;
             ny[i] = moving[i].y;
             nz[i] = moving[i].z;
         }
         writeDimer(o.outdir + "/pose_0000_0000.pdb", fixed, moving, nx, ny, nz);
-        double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        logRow(log, "pose_0000_0000", 0, 0, 0, 0, 0, 0, nativeDist, 0, 0, 0, I,
+        logRow(log, "pose_0000_0000", "native", 0, 0, 0, 0, 0, nativeDist, 0, 0, 0, I,
                mcx, mcy, mcz, "native");
     }
 
-    Rng rng(o.seed);
-    std::vector<double> nx(moving.size()), ny(moving.size()), nz(moving.size());
-    char name[64];
-    int totalAccepted = 0, totalAttempts = 0;
-
-    for (int level = 1; level <= o.levels; ++level) {
-        double lo = o.dmin + (o.dmax - o.dmin) * (level - 1) / o.levels;
-        double hi = o.dmin + (o.dmax - o.dmin) * level / o.levels;
-        int accepted = 0;
-
-        for (int p = 1; p <= o.pos; ++p) {
-            int globalPos = (level - 1) * o.pos + p;
-
-            // ---- step 1: sample a POSITION - random direction x random
-            //      distance within the shell, around the FIXED center;
-            //      this decides the moving monomer's mass center ----
-            double dirx, diry, dirz;
+    // ---- probing: distances too close never succeed, so walk upward
+    //      from --dmin in 2-A steps until the first clash-free attempt (d0) ----
+    int dminI = (int)std::ceil(o.dmin);
+    int dmaxI = (int)std::floor(o.dmax);
+    int d0 = -1, clusterId = 1;
+    std::vector<double> d0dir(3), d0R(9);
+    for (int d = dminI; d <= dmaxI && d0 < 0; d += 2) {
+        int ok = 0;
+        for (int a = 1; a <= o.probe && d0 < 0; ++a) {
+            double dirx, diry, dirz, R[9], cx, cy, cz;
             rng.unitVector(dirx, diry, dirz);
-            double dist = lo + rng.uniform() * (hi - lo);
-            double nx_c = fcx + dist * dirx;
-            double ny_c = fcy + dist * diry;
-            double nz_c = fcz + dist * dirz;
-            double tx = nx_c - mcx, ty = ny_c - mcy, tz = nz_c - mcz;
-
-            for (int r = 1; r <= o.rots; ++r) {
-                ++totalAttempts;
-
-                // ---- step 2: uniform random rotation around its own center ----
-                double R[9];
-                rng.uniformRot(R);
-
-                for (std::size_t i = 0; i < moving.size(); ++i) {
-                    double dx = moving[i].x - mcx;
-                    double dy = moving[i].y - mcy;
-                    double dz = moving[i].z - mcz;
-                    nx[i] = R[0] * dx + R[1] * dy + R[2] * dz + nx_c;
-                    ny[i] = R[3] * dx + R[4] * dy + R[5] * dz + ny_c;
-                    nz[i] = R[6] * dx + R[7] * dy + R[8] * dz + nz_c;
-                }
-
-                // ---- clash check: keep only clash-free dimers ----
-                if (grid.clash(nx, ny, nz, fixed)) {
-                    std::snprintf(name, sizeof name, "%.0f_%04d_%04d", dist, globalPos, r);
-                    logRow(log, name, level, globalPos, r, dirx, diry, dirz, dist,
-                           tx, ty, tz, R, nx_c, ny_c, nz_c, "rejected");
-                    continue;
-                }
-
-                std::snprintf(name, sizeof name, "%.0f_%04d_%04d.pdb", dist, globalPos, r);
+            rng.uniformRot(R);
+            transform(dirx, diry, dirz, (double)d, R, cx, cy, cz);
+            ++totalAttempts;
+            if (grid.clash(nx, ny, nz, fixed)) {
+                logRow(log, "-", "probe", 0, 0, dirx, diry, dirz, (double)d,
+                       0, 0, 0, R, cx, cy, cz, "rejected");
+            } else {
+                d0 = d;
+                d0dir = {dirx, diry, dirz};
+                d0R[0] = R[0]; d0R[1] = R[1]; d0R[2] = R[2];
+                d0R[3] = R[3]; d0R[4] = R[4]; d0R[5] = R[5];
+                d0R[6] = R[6]; d0R[7] = R[7]; d0R[8] = R[8];
+                ok = 1;
+                std::snprintf(name, sizeof name, "%04d_%04d_%d.pdb", clusterId, 1, d0);
                 writeDimer(o.outdir + "/" + name, fixed, moving, nx, ny, nz);
-                logRow(log, name, level, globalPos, r, dirx, diry, dirz, dist,
-                       tx, ty, tz, R, nx_c, ny_c, nz_c, "accepted");
-                ++accepted;
+                logRow(log, name, "probe", clusterId, 1, dirx, diry, dirz, (double)d0,
+                       0, 0, 0, R, fcx + d0 * dirx, fcy + d0 * diry, fcz + d0 * dirz, "accepted");
+                ++totalAccepted;
             }
         }
-
-        double ratio = (double)accepted / (o.pos * o.rots);
-        lvl << level << '\t' << lo << '-' << hi << '\t' << (o.pos * o.rots) << '\t'
-            << accepted << '\t' << ratio << '\n';
-        std::cout << "level " << level << " (" << lo << "-" << hi
-                  << " A): accepted " << accepted << "/" << (o.pos * o.rots)
-                  << " (" << ratio * 100 << "%)\n";
-        totalAccepted += accepted;
+        lvl << d << '\t' << (d0 < 0 ? "probe" : "probe") << '\t' << o.probe << '\t'
+            << ok << '\t' << (double)ok / o.probe << '\n';
+        if (d0 < 0)
+            std::cout << "probe distance " << d << " A: no success in "
+                      << o.probe << " attempts\n";
     }
+    if (d0 < 0) {
+        std::cerr << "ERROR: no clash-free pose found up to " << dmaxI
+                  << " A — increase --dmax or check the inputs\n";
+        return 1;
+    }
+    std::cout << "First clash-free distance: d0 = " << d0 << " A\n";
+
+    // ---- sphere-area-ratio distribution over 2-A shells ----
+    // n(d) = N * (d/d0)^2 : N attempts at the first distance d0, more
+    // attempts at farther distances (proportional to the sphere area)
+    std::vector<int> count(dmaxI + 1, 0);
+    {
+        long long total = 0;
+        for (int d = d0; d <= dmaxI; d += 2) {
+            count[d] = (int)std::llround((double)o.attempt * (double)(d * d) / (double)(d0 * d0));
+            if (count[d] < 0) count[d] = 0;
+            total += count[d];
+        }
+        std::cout << "Moving attempts per distance: " << count[d0];
+        for (int d = d0 + 2; d <= dmaxI; d += 2) std::cout << ", " << count[d];
+        std::cout << " (total positions: " << total << ", x " << o.rots
+                  << " rotations = " << total * o.rots << " conformations)\n";
+    }
+
+    // ---- cluster 1: the probing success + the remaining rotations ----
+    for (int r = 2; r <= o.rots; ++r) {
+        double R[9];
+        rng.uniformRot(R);
+        double cx, cy, cz;
+        transform(d0dir[0], d0dir[1], d0dir[2], (double)d0, R, cx, cy, cz);
+        ++totalAttempts;
+        if (grid.clash(nx, ny, nz, fixed)) {
+            std::snprintf(name, sizeof name, "%04d_%04d_%d", clusterId, r, d0);
+            logRow(log, name, "mc", clusterId, r, d0dir[0], d0dir[1], d0dir[2],
+                   (double)d0, 0, 0, 0, R, cx, cy, cz, "rejected");
+        } else {
+            std::snprintf(name, sizeof name, "%04d_%04d_%d.pdb", clusterId, r, d0);
+            writeDimer(o.outdir + "/" + name, fixed, moving, nx, ny, nz);
+            logRow(log, name, "mc", clusterId, r, d0dir[0], d0dir[1], d0dir[2],
+                   (double)d0, 0, 0, 0, R, cx, cy, cz, "accepted");
+            ++totalAccepted;
+        }
+    }
+
+    // ---- Monte Carlo over the remaining positions (OpenMP parallel) ----
+    // cluster IDs are assigned sequentially FIRST so they stay deterministic;
+    // then each position is an independent task (own RNG, own buffers)
+    std::vector<std::pair<int, int>> tasks;   // (distance, clusterId)
+    {
+        int cid = 1;   // cluster 1 = the probing success
+        for (int d = d0; d <= dmaxI; d += 2) {
+            int start = (d == d0) ? 1 : 0;
+            for (int p = start; p < count[d]; ++p)
+                tasks.push_back({d, ++cid});
+        }
+    }
+    std::vector<long long> att(dmaxI + 1, 0), acc(dmaxI + 1, 0);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic) num_threads(o.threads)
+#endif
+    for (long long t = 0; t < (long long)tasks.size(); ++t) {
+        const int d = tasks[t].first;
+        const int cid = tasks[t].second;
+        // unique seed per TASK (not per thread): every position must draw
+        // its own random direction, otherwise all positions share the same
+        // direction and the mass centers lie on a line
+        unsigned long long tseed = o.seed
+            ? (o.seed ^ (unsigned long long)(t + 1) * 0x9E3779B97F4A7C15ULL)
+            : 0;   // seed 0 = random_device per task
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        Rng rng(tseed);
+        std::vector<double> pnx(moving.size()), pny(moving.size()), pnz(moving.size());
+        char pname[64];
+        // per-thread log part (no locking on the shared log)
+        char part[128];
+        std::snprintf(part, sizeof part, "%s/moves_%03d.tsv.part", o.outdir.c_str(), tid);
+        std::ofstream plog(part, std::ios::app);
+        if (!plog) {
+            std::cerr << "ERROR: cannot write " << part << "\n";
+            std::exit(1);
+        }
+        plog.setf(std::ios::fixed);
+        double dirx, diry, dirz;
+        rng.unitVector(dirx, diry, dirz);
+        long long tatt = 0, tacc = 0;
+        for (int r = 1; r <= o.rots; ++r) {
+            double R[9];
+            rng.uniformRot(R);
+            double cx = fcx + d * dirx;
+            double cy = fcy + d * diry;
+            double cz = fcz + d * dirz;
+            for (std::size_t i = 0; i < moving.size(); ++i) {
+                double dx = moving[i].x - mcx;
+                double dy = moving[i].y - mcy;
+                double dz = moving[i].z - mcz;
+                pnx[i] = R[0] * dx + R[1] * dy + R[2] * dz + cx;
+                pny[i] = R[3] * dx + R[4] * dy + R[5] * dz + cy;
+                pnz[i] = R[6] * dx + R[7] * dy + R[8] * dz + cz;
+            }
+            ++tatt;
+            if (grid.clash(pnx, pny, pnz, fixed)) {
+                std::snprintf(pname, sizeof pname, "%04d_%04d_%d", cid, r, d);
+                logRow(plog, pname, "mc", cid, r, dirx, diry, dirz,
+                       (double)d, 0, 0, 0, R, cx, cy, cz, "rejected");
+            } else {
+                std::snprintf(pname, sizeof pname, "%04d_%04d_%d.pdb", cid, r, d);
+                writeDimer(o.outdir + "/" + pname, fixed, moving, pnx, pny, pnz);
+                logRow(plog, pname, "mc", cid, r, dirx, diry, dirz,
+                       (double)d, 0, 0, 0, R, cx, cy, cz, "accepted");
+                ++tacc;
+            }
+        }
+        plog.close();
+        // merge this task's counters once (cheap compared to per-attempt atomics)
+        #pragma omp atomic
+        att[d] += tatt;
+        #pragma omp atomic
+        acc[d] += tacc;
+        totalAttempts += tatt;
+        totalAccepted += tacc;
+    }
+    // merge the per-thread log parts into moves.tsv
+    for (int tid = 0; tid < o.threads; ++tid) {
+        char part[128];
+        std::snprintf(part, sizeof part, "%s/moves_%03d.tsv.part", o.outdir.c_str(), tid);
+        std::ifstream pin(part);
+        if (!pin) continue;
+        log << pin.rdbuf();
+        pin.close();
+        std::remove(part);
+    }
+    // per-distance stats for the Monte Carlo phase (cluster 1 at d0 included)
+    for (int d = d0; d <= dmaxI; d+=2) {
+        long long a = att[d], c = acc[d];
+        if (d == d0) { a += o.rots; /* cluster 1 rotations (probing success counted) */ }
+        lvl << d << '\t' << "mc" << '\t' << a << '\t' << c << '\t'
+            << (a ? (double)c / a : 0.0) << '\n';
+    }
+
     log.close();
     lvl.close();
 
     std::cout << "Total: " << totalAccepted << "/" << totalAttempts
-              << " accepted (" << (double)totalAccepted / totalAttempts * 100
+              << " accepted (" << (totalAttempts ? (double)totalAccepted / totalAttempts * 100 : 0)
               << "%), plus the native pose\n";
-    std::cout << "Outputs: " << o.outdir << "/ (<dist>_<pos>_<rot>.pdb, moves.tsv, levels.txt)\n";
+    std::cout << "Outputs: " << o.outdir << "/ (<cluster>_<rot>_<dist>.pdb, moves.tsv, levels.txt)\n";
     return 0;
 }
